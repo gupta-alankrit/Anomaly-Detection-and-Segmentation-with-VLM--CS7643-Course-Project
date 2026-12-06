@@ -1,189 +1,222 @@
-import os
+"""The text branch: Qwen3-VL with a LoRA.
+
+Input: K healthy reference images (K = 0, 1, 2 or 4), the query image and a question.
+Output: `Yes. This {name} has a defect: {types}. <SEG>` or `No. This {name} has no defect.`
+
+Three things are read from the model:
+  * the Yes/No score  = log p(Yes) - log p(No) at the first answer position,
+  * the written text  (defect type),
+  * the <SEG> state   = last-layer hidden state at the <SEG> token, later the prompt of the mask head.
+"""
+import time
+
+import numpy as np
 import torch
+import torch.nn.functional as F
+from peft import LoraConfig, PeftModel, get_peft_model
+from PIL import Image
 from torch import nn
-from transformers import AutoProcessor, AutoModelForMultimodalLM, BitsAndBytesConfig
-from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
+from transformers import AutoModelForImageTextToText, AutoProcessor
 
-class SmolVLMBackbone(nn.Module):
-    def __init__(
-            self,
-            model_id: str = "HuggingFaceTB/SmolVLM2-2.2B-Instruct",
-            lora_r: int = 16,
-            lora_alpha: int = 32,
-            lora_dropout: float = 0.05,
-            seg_token: str = "<SEG>",
-            compute_dtype: torch.dtype = torch.bfloat16,
-    ):
-        super().__init__()
-        self.model_id = model_id
-        self.seg_token = seg_token
-        self.compute_dtype = compute_dtype
+import config
+from config import DATA_ROOTS, HF_CACHE, NAMES
 
-        self.processor = AutoProcessor.from_pretrained(model_id)
+
+class AnomalyVLM:
+    def __init__(self, records, types, settings, use_reference=True, use_type=True, checkpoint=None, lora=True,
+                 device="cuda", shots=1):
+        """records / types: {dataset: ...} from data.datasets.
+        use_reference=False shows only the query image. use_type=False drops the defect type from the answer.
+        checkpoint: folder of a saved LoRA. lora=False keeps the original model (zero-shot).
+        """
+        self.records, self.types, self.cfg, self.device = records, types, settings, device
+        self.use_reference = use_reference
+        self.prompt = config.PROMPT_WITH_REFERENCE if use_reference else config.PROMPT_NO_REFERENCE
+        if use_reference and shots > 1:   # all reference images in one prompt, before the query
+            self.prompt = config.PROMPT_SEVERAL_REFERENCES.replace("{k}", str(shots))
+        self.answer_defect = config.ANSWER_DEFECT_WITH_TYPE if use_type else config.ANSWER_DEFECT_NO_TYPE
+        self.forced_start = config.FORCED_START_WITH_TYPE if use_type else config.FORCED_START_NO_TYPE
+
+        kwargs = dict(cache_dir=str(HF_CACHE))   # set HF_HUB_OFFLINE=1 to use only the files already downloaded
+        self.processor = AutoProcessor.from_pretrained(settings["model_id"], **kwargs)
         self.tokenizer = self.processor.tokenizer
-        self.tokenizer.add_tokens([seg_token], special_tokens=True)
-        self.seg_token_id = self.tokenizer.convert_tokens_to_ids(seg_token)
+        self.tokenizer.padding_side = "left"
+        self.model = AutoModelForImageTextToText.from_pretrained(settings["model_id"], dtype=torch.bfloat16, **kwargs)
+        self.model.to(device).requires_grad_(False)
 
-        bnb_config = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_use_double_quant=True,
-            bnb_4bit_compute_dtype=compute_dtype,
-        )
+        self.peft_model = None
+        if lora and checkpoint:
+            self.peft_model = PeftModel.from_pretrained(self.model, str(checkpoint), is_trainable=True)
+        elif lora:
+            targets = [n for n, m in self.model.named_modules()
+                       if "language_model" in n and n.split(".")[-1] in settings["lora_targets"]
+                       and isinstance(m, nn.Linear)]
+            self.peft_model = get_peft_model(self.model, LoraConfig(
+                r=settings["lora_rank"], lora_alpha=settings["lora_alpha"], lora_dropout=settings["lora_dropout"],
+                target_modules=targets))
 
-        base_vlm = AutoModelForMultimodalLM.from_pretrained(
-            model_id,
-            quantization_config=bnb_config,
-            device_map="auto",
-        )
+        self.seg_id = self.tokenizer.convert_tokens_to_ids(settings["seg_token"])
+        self.yes_ids = self._single_tokens(settings["yes_tokens"])
+        self.no_ids = self._single_tokens(settings["no_tokens"])
+        self.head = self.model.lm_head.weight
 
-        base_vlm.resize_token_embeddings(len(self.tokenizer))
-        base_vlm = prepare_model_for_kbit_training(base_vlm)
+    def _single_tokens(self, words):
+        ids = [self.tokenizer.encode(w, add_special_tokens=False) for w in words]
+        assert all(len(t) == 1 for t in ids), "Yes/No must be single tokens."
+        return torch.tensor([t[0] for t in ids], device=self.device)
 
-        lora_config = LoraConfig(
-            r=lora_r,
-            lora_alpha=lora_alpha,
-            target_modules=[
-                "q_proj", "k_proj", "v_proj", "o_proj",
-                "gate_proj", "up_proj", "down_proj"
-            ],
-            lora_dropout=lora_dropout,
-            bias="none",
-        )
+    def trainable_parameters(self):
+        return [p for p in self.peft_model.parameters() if p.requires_grad]
 
-        self.vlm = get_peft_model(base_vlm, lora_config)
+    def train(self):
+        self.peft_model.train()
 
-        self.vlm.get_input_embeddings().weight.requires_grad = True
-        self.vlm.get_output_embeddings().weight.requires_grad = True
+    def eval(self):
+        (self.peft_model or self.model).eval()
 
-        self.hidden_size = self.vlm.config.text_config.hidden_size
+    def save(self, folder):
+        self.peft_model.save_pretrained(folder)
 
-    @property
-    def _unwrapped_vlm(self):
-        """Resolves PEFT wrapping cleanly to access underlying text_model and lm_head."""
-        return self.vlm.base_model.model if isinstance(self.vlm, PeftModel) else self.vlm
+    # ---------------------------------------------------------------- prompt and answer
+    def photo(self, dataset, row):
+        with Image.open(DATA_ROOTS[dataset] / self.records[dataset][row]["image"]) as im:
+            im = im.convert("RGB")
+            scale = min(1, self.cfg["image_long_side"] / max(im.size))
+            if scale < 1:
+                return im.resize((round(im.width * scale), round(im.height * scale)), Image.Resampling.BICUBIC)
+            return im.copy()
 
-    def embed_tokens(self, input_ids: torch.Tensor) -> torch.Tensor:
-        """Converts token IDs into LLM input embeddings."""
-        return self.vlm.get_input_embeddings()(input_ids)
+    def chat(self, dataset, query, reference, name):
+        images = [self.photo(dataset, int(r)) for r in np.atleast_1d(reference)] if self.use_reference else []
+        images.append(self.photo(dataset, query))
+        content = [{"type": "image", "image": im} for im in images]
+        content.append({"type": "text", "text": self.prompt.format(name=name)})
+        return [{"role": "user", "content": content}]
 
-    def forward(
-        self,
-        inputs_embeds: torch.Tensor,
-        attention_mask: torch.Tensor = None,
-        labels: torch.Tensor = None,
-    ) -> dict:
+    def answer(self, dataset, query, name):
+        r = self.records[dataset][query]
+        if r["label"] != "anomaly":
+            return config.ANSWER_HEALTHY.format(name=name)
+        return self.answer_defect.format(name=name, types=self.types[dataset][r["image"]], seg=self.cfg["seg_token"])
+
+    def _encode(self, chats, generation_prompt):
+        return self.processor.apply_chat_template(
+            chats, add_generation_prompt=generation_prompt, tokenize=True, return_dict=True, return_tensors="pt",
+            processor_kwargs=dict(padding=True)).to(self.device)
+
+    def clean(self, token_ids):
+        text = self.tokenizer.decode(token_ids, skip_special_tokens=False).split("<|im_end|>")[0]
+        return text.replace(self.cfg["seg_token"], "<SEG>").strip()
+
+    # ---------------------------------------------------------------- training loss
+    def text_loss(self, dataset, items):
+        """items: (category, query row, reference row, named).
+
+        Next-token cross-entropy on the answer, with the first token (Yes/No) weighted more.
+        Returns the loss per example and the first-token logits.
         """
-        Runs a forward pass directly through the causal text backbone using pre-fused
-        multimodal embeddings [visual_embeds | adapted_text_prompts | conversation_embeds].
+        chats, targets = [], []
+        for category, query, reference, named in items:
+            name = NAMES[category] if named else self.cfg["unnamed"]
+            answer = self.answer(dataset, query, name)
+            chats.append(self.chat(dataset, query, reference, name)
+                         + [{"role": "assistant", "content": [{"type": "text", "text": answer}]}])
+            targets.append(self.tokenizer.encode(answer + "<|im_end|>", add_special_tokens=False))
+        inputs = self._encode(chats, generation_prompt=False)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            hidden = self.model.model(**inputs).last_hidden_state
+
+        losses, first = [], []
+        for row, target in enumerate(targets):
+            # Rows are left-padded, so the answer ends one token before the end of every row.
+            n = len(target)
+            assert inputs["input_ids"][row, -1 - n:-1].tolist() == target, "Answer tokens are not where expected."
+            logits = hidden[row, -2 - n:-2].float() @ self.head.float().T
+            weight = torch.ones(n, device=self.device)
+            weight[0] = self.cfg["first_token_weight"]
+            token_loss = F.cross_entropy(logits, torch.tensor(target, device=self.device), reduction="none")
+            losses.append((token_loss * weight).sum() / weight.sum())
+            first.append(logits[0].detach())
+        return torch.stack(losses), torch.stack(first)
+
+    def yes_score(self, logits):
+        """Positive means Yes (defect)."""
+        return torch.logsumexp(logits[:, self.yes_ids], 1) - torch.logsumexp(logits[:, self.no_ids], 1)
+
+    # ---------------------------------------------------------------- scoring
+    @torch.inference_mode()
+    def score_pairs(self, dataset, pairs, file, tag, step, rows=None):
+        """Yes/No score, written text and <SEG> state of every pair. One generation per pair.
+
+        The answer is started with `Yes. This {name} has a defect:` so that <SEG> is always written;
+        the model's own decision is the Yes/No score at the first answer position of the same pass.
+        Results are cached in `file` (dict of state, score, found, text keyed by pair number).
+        pairs["reference"] holds one row per pair, or several ([pairs, shots]). rows: only these pair numbers.
         """
-        core = self._unwrapped_vlm
-
-        outputs = core.model.text_model(
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            output_hidden_states=True,
-            return_dict=True,
-        )
-        last_hidden_state = outputs.last_hidden_state
-        logits = core.lm_head(last_hidden_state)
-
-        loss = None
-        if labels is not None:
-            shift_logits = logits[..., :-1, :].contiguous()
-            shift_labels = labels[..., 1:].contiguous()
-            loss = nn.CrossEntropyLoss(ignore_index=-100)(
-                shift_logits.view(-1, shift_logits.size(-1)),
-                shift_labels.view(-1),
-            )
-
-        return {
-            "loss": loss,
-            "logits": logits,
-            "last_hidden_state": last_hidden_state,
-        }
-
-    @torch.no_grad()
-    def generate_from_embeds(
-        self,
-        inputs_embeds: torch.Tensor,
-        attention_mask: torch.Tensor = None,
-        max_new_tokens: int = 64,
-    ) -> tuple[list[str], torch.Tensor]:
-        """
-        Autoregressive greedy decoding for inference/evaluation, returning both the
-        decoded text and the final hidden state of the <SEG> token for SAM prompting.
-        """
+        store = torch.load(file, weights_only=False) if file.exists() else None
+        if store is None or store["step"] != step:
+            store = dict(step=step, state={}, score={}, found={}, text={})
+        todo = [n for n in (range(len(pairs["query"])) if rows is None else rows) if n not in store["state"]]
         self.eval()
-        core = self._unwrapped_vlm
-        cur_embeds = inputs_embeds
-        cur_mask = attention_mask
-        generated_ids = []
-        seg_hidden_states = None
 
-        for _ in range(max_new_tokens):
-            out = core.model.text_model(
-                inputs_embeds=cur_embeds,
-                attention_mask=cur_mask,
-                return_dict=True,
-            )
-            last_hidden = out.last_hidden_state[:, -1, :]  # [B, D]
-            next_token = torch.argmax(core.lm_head(last_hidden), dim=-1, keepdim=True)  # [B, 1]
-            generated_ids.append(next_token)
+        # One category per batch, so every row has the same forced start.
+        batches = []
+        for category in sorted(set(pairs["category"])):
+            rows = [n for n in todo if pairs["category"][n] == category]
+            batches += [rows[j:j + self.cfg["eval_batch"]] for j in range(0, len(rows), self.cfg["eval_batch"])]
 
-            # Capture hidden state right when <SEG> is emitted
-            is_seg = (next_token.squeeze(-1) == self.seg_token_id)
-            if is_seg.any():
-                if seg_hidden_states is None:
-                    seg_hidden_states = torch.zeros_like(last_hidden)
-                seg_hidden_states[is_seg] = last_hidden[is_seg]
+        began = time.time()
+        for k, part in enumerate(batches):
+            name = NAMES[pairs["category"][part[0]]]
+            chats = [self.chat(dataset, int(pairs["query"][n]), pairs["reference"][n], name) for n in part]
+            inputs = self._encode(chats, generation_prompt=True)
+            start = self.tokenizer.encode(self.forced_start.format(name=name), add_special_tokens=False)
+            full = self.tokenizer.encode(self.answer_defect.format(name=name, types="scratch", seg=self.cfg["seg_token"]),
+                                         add_special_tokens=False)
+            assert full[:len(start)] == start, "The forced start is not tokenized like the start of a trained answer."
 
-            if (next_token == self.tokenizer.eos_token_id).all():
-                break
+            # Append the forced start to every per-token tensor (text tokens: type 0, attended).
+            add = torch.tensor(start, device=self.device).expand(len(part), -1)
+            before = inputs["input_ids"].shape[1]
+            for key, value in list(inputs.items()):
+                if key != "input_ids" and torch.is_tensor(value) and value.dim() == 2 and value.shape == (len(part), before):
+                    fill = torch.ones_like(add) if key == "attention_mask" else torch.zeros_like(add)
+                    inputs[key] = torch.cat([value, fill.to(value.dtype)], 1)
+            inputs["input_ids"] = torch.cat([inputs["input_ids"], add], 1)
+            length = before + len(start)
 
-            next_embed = self.embed_tokens(next_token)
-            cur_embeds = torch.cat([cur_embeds, next_embed], dim=1)
-            if cur_mask is not None:
-                cur_mask = torch.cat(
-                    [cur_mask, torch.ones_like(next_token, device=cur_mask.device)], dim=1
-                )
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                g = self.model.generate(**inputs, max_new_tokens=self.cfg["forced_new_tokens"], do_sample=False,
+                                        output_hidden_states=True, return_dict_in_generate=True)
+            written = g.sequences[:, length:]
+            first_answer = g.hidden_states[0][-1][:, length - len(start) - 1]
+            score = self.yes_score(first_answer.float() @ self.head.float().T).tolist()
+            for b, n in enumerate(part):
+                spot = (written[b] == self.seg_id).nonzero().flatten()
+                found = len(spot) > 0 and int(spot[0]) + 1 < len(g.hidden_states)
+                at = int(spot[0]) + 1 if found else len(g.hidden_states) - 1   # the step whose input token is <SEG>
+                store["state"][n] = g.hidden_states[at][-1][b, -1].float().cpu().half()
+                store["score"][n] = score[b]
+                store["found"][n] = bool(found)
+                store["text"][n] = self.clean(written[b])
+            if (k + 1) % 40 == 0 or k + 1 == len(batches):
+                torch.save(store, file)
+                print(f"{tag}: {k + 1}/{len(batches)} batches · {(time.time() - began) / 60:.1f} min", flush=True)
+        return store
 
-        gen_tensor = torch.cat(generated_ids, dim=1)
-        texts = self.tokenizer.batch_decode(gen_tensor, skip_special_tokens=False)
-        return texts, seg_hidden_states
-
-    def save_adapters(self, save_dir: str):
-        """Saves only LoRA weights, tokenizer, and resized embedding layers."""
-        os.makedirs(save_dir, exist_ok=True)
-        self.vlm.save_pretrained(save_dir)
-        self.tokenizer.save_pretrained(save_dir)
-        torch.save(
-            {
-                "embed_tokens": self.vlm.get_input_embeddings().state_dict(),
-                "lm_head": self.vlm.get_output_embeddings().state_dict(),
-            },
-            os.path.join(save_dir, "seg_embeddings.pt"),
-        )
-
-    def load_adapters(self, save_dir: str):
-        """Loads trained LoRA adapters and <SEG> token embeddings."""
-        self.vlm = PeftModel.from_pretrained(self.vlm.base_model.model, save_dir)
-        emb_ckpt = torch.load(os.path.join(save_dir, "seg_embeddings.pt"), map_location="cpu")
-        self.vlm.get_input_embeddings().load_state_dict(emb_ckpt["embed_tokens"])
-        self.vlm.get_output_embeddings().load_state_dict(emb_ckpt["lm_head"])
-
-class VisualResidualProjector(nn.Module):
-    def __init__(self, vis_dim: int, llm_dim: int, device: str = "cpu"):
-        super().__init__()
-        self.device = device
-        self.net = nn.Sequential(
-            nn.LayerNorm(vis_dim * 2),
-            nn.Linear(vis_dim * 2, llm_dim),
-            nn.GELU(),
-            nn.Linear(llm_dim, llm_dim),
-        ).to(device)
-
-    def forward(self, x_q: torch.Tensor, delta_x: torch.Tensor) -> torch.Tensor:
-        # x_q, delta_x: [B, N_patches, vis_dim]
-        fused = torch.cat([x_q, delta_x], dim=-1)  # [B, N_patches, 2 * vis_dim]
-        return self.net(fused)                     # [B, N_patches, llm_dim]
+    @torch.inference_mode()
+    def write(self, dataset, pairs, rows, named):
+        """Free generation (no forced start). Returns (pair number, name used, text) per row."""
+        self.eval()
+        result = []
+        for j in range(0, len(rows), self.cfg["eval_batch"]):
+            part = rows[j:j + self.cfg["eval_batch"]]
+            names = [NAMES[pairs["category"][n]] if named else self.cfg["unnamed"] for n in part]
+            chats = [self.chat(dataset, int(pairs["query"][n]), pairs["reference"][n], name)
+                     for n, name in zip(part, names)]
+            inputs = self._encode(chats, generation_prompt=True)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                produced = self.model.generate(**inputs, max_new_tokens=self.cfg["max_new_tokens"], do_sample=False)
+            for n, name, sequence in zip(part, names, produced[:, inputs["input_ids"].shape[1]:]):
+                result.append((n, name, self.clean(sequence)))
+        return result

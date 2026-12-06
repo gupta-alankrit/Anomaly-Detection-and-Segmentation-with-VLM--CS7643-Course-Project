@@ -1,2 +1,12 @@
-scripts/WinCLIP/visa_anomaly_detection/visa/**
-**/__pycache__/**
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+*.pt
+*.npy
+*.npz
+
+# datasets, caches and runs, if FLAWTRACE_ROOT points at this folder
+/baselines/
+/data/feature_cache/
+/data/hf_cache/
+/results/

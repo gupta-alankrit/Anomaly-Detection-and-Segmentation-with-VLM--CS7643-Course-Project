@@ -1,93 +1,144 @@
+"""The mask branch: SAM's mask decoder, prompted by the VLM and by CLIP.
+
+SAM ViT-B's image encoder is frozen (its features are cached). A copy of its mask decoder is trained.
+The decoder receives
+  * a sparse prompt: the VLM's <SEG> state, projected to 256 numbers            (switch: use_seg)
+  * a dense prompt:  the anomaly map, through SAM's own mask-input layers        (switch: use_map)
+                     plus, optionally, the CLIP difference features              (switch: use_residual)
+"""
+import copy
+import json
+import math
+import time
+
+import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-from transformers import SamModel, SamProcessor
+from PIL import Image, ImageOps
+from torch import nn
+
+from config import DATA_ROOTS, SAM_CACHE
 
 
-class PromptGenerator(nn.Module):
-    """Maps VLM <SEG> hidden state [B, llm_dim] -> SAM sparse prompt [B, 1, 256]."""
-    def __init__(self, llm_dim: int, sam_prompt_dim: int = 256):
+class FeaturePrompt(nn.Module):
+    """CLIP difference features [B,1369,layers,1024] -> an addition to SAM's dense prompt [B,256,64,64]."""
+
+    def __init__(self, layers=4, width=1024, small=64, dropout=0.1):
         super().__init__()
-        self.net = nn.Sequential(
-            nn.LayerNorm(llm_dim),
-            nn.Linear(llm_dim, sam_prompt_dim),
-            nn.GELU(),
-            nn.Linear(sam_prompt_dim, sam_prompt_dim),
-        )
+        self.residual = nn.ModuleList([nn.Linear(width, small) for _ in range(layers)])
+        self.mix = nn.Sequential(nn.GELU(), nn.Dropout(dropout), nn.Linear(small * layers, 256), nn.GELU(),
+                                 nn.Linear(256, 256))
+        # Starts at zero, so at step 0 the head behaves as if the features were absent.
+        nn.init.zeros_(self.mix[-1].weight)
+        nn.init.zeros_(self.mix[-1].bias)
 
-    def forward(self, h_seg: torch.Tensor) -> torch.Tensor:
-        return self.net(h_seg).unsqueeze(1)  # [B, 1, 256]
+    def forward(self, residual, valid):
+        per_layer = [project(residual[:, :, k]) for k, project in enumerate(self.residual)]
+        x = self.mix(torch.cat(per_layer, -1)) * valid[..., None]
+        g = math.isqrt(x.shape[1])
+        x = x.transpose(1, 2).reshape(len(x), 256, g, g)
+        return F.interpolate(x, size=(64, 64), mode="bilinear", align_corners=False)
 
-class DenseResidualPrompt(nn.Module):
-    """Maps patch residuals [B, N, vis_dim] -> SAM dense prompt [B, 256, 64, 64]."""
-    def __init__(self, vis_dim: int = 768, sam_dim: int = 256):
+
+class MaskHead(nn.Module):
+    def __init__(self, sam, use_seg=True, use_map=True, use_residual=True, layers=4, feature_width=64,
+                 feature_dropout=0.1, seg_width=2048):
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Conv2d(vis_dim, sam_dim, kernel_size=1),
-            nn.GELU(),
-            nn.Conv2d(sam_dim, sam_dim, kernel_size=3, padding=1),
-        )
-        # Zero-init final conv so step 0 starts identically to SAM's default no_mask_embed
-        nn.init.zeros_(self.net[-1].weight)
-        nn.init.zeros_(self.net[-1].bias)
+        self.use_seg, self.use_map = use_seg, use_map
+        self.features = FeaturePrompt(layers, small=feature_width, dropout=feature_dropout) if use_residual else None
+        self.decoder = copy.deepcopy(sam.mask_decoder).requires_grad_(True)
+        if use_map:
+            self.map_input = copy.deepcopy(sam.prompt_encoder.mask_embed).requires_grad_(True)
+            self.gain = nn.Parameter(torch.tensor(4.0))
+        else:   # SAM's own "no mask given" embedding
+            self.no_map = nn.Parameter(sam.prompt_encoder.no_mask_embed.weight.detach().clone().reshape(1, 256, 1, 1))
+        if use_seg:
+            self.project = nn.Sequential(nn.LayerNorm(seg_width), nn.Linear(seg_width, 1024), nn.GELU(),
+                                         nn.Linear(1024, 256))
+        else:   # one learned prompt for every image, starting from SAM's "not a point" embedding
+            self.token = nn.Parameter(sam.prompt_encoder.not_a_point_embed.weight.detach().clone().reshape(1, 256))
+        self.register_buffer("position", sam.get_image_wide_positional_embeddings().detach().clone())
 
-    def forward(self, delta_x: torch.Tensor, grid_hw: tuple[int, int] = (64, 64)) -> torch.Tensor:
-        B, N, C = delta_x.shape
-        g = int(N ** 0.5)
-        spatial = delta_x.transpose(1, 2).reshape(B, C, g, g)  # [B, 768, 14, 14]
-        up = F.interpolate(spatial, size=grid_hw, mode="bilinear", align_corners=False)
-        return self.net(up)  # [B, 256, 64, 64]
+    def new_parameters(self):
+        """Parameters that do not come from SAM; they get the larger learning rate."""
+        from_sam = {id(p) for p in self.decoder.parameters()}
+        if self.use_map:
+            from_sam |= {id(p) for p in self.map_input.parameters()}
+        return [p for p in self.parameters() if id(p) not in from_sam]
 
-class SamMaskBranch(nn.Module):
-    def __init__(self, llm_dim: int, model_id: str = "facebook/sam-vit-base", vis_dim: int = 768, device: str = "cuda"):
-        super().__init__()
-        self.device = device
-        self.vis_dim = vis_dim
-        self.processor = SamProcessor.from_pretrained(model_id)
-        self.sam = SamModel.from_pretrained(model_id).to(device)
+    def forward(self, image, seg, area, features=None):
+        """image [B,256,64,64] SAM features, seg [B,2048], area [B,256,256] scaled anomaly map,
+        features = (residual, valid) -> mask logits [B,256,256]."""
+        n = len(image)
+        sparse = self.project(seg) if self.use_seg else self.token.expand(n, -1)
+        dense = self.map_input(self.gain * area[:, None]) if self.use_map else self.no_map.expand(n, -1, 64, 64)
+        if self.features is not None:
+            dense = dense + self.features(*features)
+        masks, _ = self.decoder(image_embeddings=image, image_positional_embeddings=self.position.expand(n, -1, -1, -1),
+                                sparse_prompt_embeddings=sparse[:, None, None], dense_prompt_embeddings=dense,
+                                multimask_output=False)
+        return masks[:, 0, 0]
 
-        # Freeze image encoder & prompt encoder; keep mask_decoder trainable
-        self.sam.vision_encoder.requires_grad_(False).eval()
-        self.sam.prompt_encoder.requires_grad_(False).eval()
-        self.sam.mask_decoder.requires_grad_(True)
 
-        sam_dim = self.sam.config.vision_config.output_channels  # 256
-        self.prompt_generator = PromptGenerator(llm_dim=llm_dim, sam_prompt_dim=sam_dim).to(device)
-        self.dense_prompt_gen = DenseResidualPrompt(vis_dim=vis_dim, sam_dim=sam_dim).to(device)
+def mask_loss(logits, truth, bce_weight=2.0, dice_weight=0.5, defect_pixel_weight=5.0):
+    """bce_weight x pixel BCE (defect pixels weighted more) + dice_weight x Dice.
 
-    @torch.no_grad()
-    def encode_images(self, query_imgs) -> torch.Tensor:
-        """Runs frozen SAM image encoder -> [B, 256, 64, 64]."""
-        inputs = self.processor(images=query_imgs, return_tensors="pt").to(self.device)
-        return self.sam.get_image_embeddings(inputs["pixel_values"])
+    Dice is computed only on images that have a defect; healthy images are handled by the BCE.
+    """
+    bce = F.binary_cross_entropy_with_logits(logits, truth, pos_weight=torch.tensor(defect_pixel_weight, device=logits.device))
+    p = torch.sigmoid(logits)
+    has_defect = truth.flatten(1).any(1)
+    dice = 1 - (2 * (p * truth).flatten(1).sum(1) + 1) / (p.flatten(1).sum(1) + truth.flatten(1).sum(1) + 1)
+    dice = dice[has_defect].mean() if has_defect.any() else logits.sum() * 0
+    return bce_weight * bce + dice_weight * dice, float(bce), float(dice)
 
-    def forward(self, query_imgs, delta_x, h_seg: torch.Tensor, target_size: tuple[int, int]) -> torch.Tensor:
-        """
-        h_seg: [B, llm_dim] extracted from the VLM's <SEG> token position
-        returns: mask logits of shape [B, 1, H, W]
-        """
-        image_embeds = self.encode_images(query_imgs)                        # [B, 256, 64, 64]
-        image_pe = self.sam.get_image_wide_positional_embeddings()           # [1, 256, 64, 64]
 
-        sparse_prompts = self.prompt_generator(h_seg)                        # [B, 1, 256]
-        # SAM expects [B, num_prompts, num_tokens, 256]
-        sparse_prompts = sparse_prompts.unsqueeze(1)
+def focal_mask_loss(logits, truth, focal_weight=20.0, dice_weight=1.0, alpha=0.75, gamma=2.0):
+    """The mask loss of our milestone model, for comparison: focal_weight x focal loss + dice_weight x Dice.
 
-        # Standard SAM "no-mask" dense prompt embedding
-        B = h_seg.shape[0]
-        dense_prompts = (
-            self.sam.prompt_encoder.no_mask_embed.weight.reshape(1, -1, 1, 1)
-            .expand(B, -1, image_embeds.shape[-2], image_embeds.shape[-1])
-            + self.dense_prompt_gen(delta_x, grid_hw=image_embeds.shape[-2:])
-        )
+    Focal loss: pixel BCE x (1 - p_correct)^gamma, so pixels already classified well count less;
+    alpha weights defect pixels against healthy ones. Returns the same three values as mask_loss.
+    """
+    bce = F.binary_cross_entropy_with_logits(logits, truth, reduction="none")
+    p = torch.sigmoid(logits)
+    correct = p * truth + (1 - p) * (1 - truth)
+    focal = ((alpha * truth + (1 - alpha) * (1 - truth)) * (1 - correct) ** gamma * bce).mean()
+    has_defect = truth.flatten(1).any(1)
+    dice = 1 - (2 * (p * truth).flatten(1).sum(1) + 1) / (p.flatten(1).sum(1) + truth.flatten(1).sum(1) + 1)
+    dice = dice[has_defect].mean() if has_defect.any() else logits.sum() * 0
+    return focal_weight * focal + dice_weight * dice, float(focal), float(dice)
 
-        low_res_masks, _ = self.sam.mask_decoder(
-            image_embeddings=image_embeds,
-            image_positional_embeddings=image_pe,
-            sparse_prompt_embeddings=sparse_prompts,
-            dense_prompt_embeddings=dense_prompts,
-            multimask_output=False,
-        )
-        # low_res_masks: [B, 1, 1, 256, 256] -> squeeze & upsample to target_size
-        mask_logits = low_res_masks.squeeze(1)
-        return F.interpolate(mask_logits, size=target_size, mode="bilinear", align_corners=False)
+
+def sam_input(dataset, image_path):
+    """Query padded right/bottom to a square and resized to 1024, so the mask grid matches the stored masks."""
+    with Image.open(DATA_ROOTS[dataset] / image_path) as im:
+        im = im.convert("RGB")
+        w, h = im.size
+        im = ImageOps.expand(im, (0, 0, max(w, h) - w, max(w, h) - h)).resize((1024, 1024), Image.Resampling.BICUBIC)
+    x = torch.from_numpy(np.asarray(im).copy()).permute(2, 0, 1).float() / 255
+    return (x - torch.tensor([.485, .456, .406])[:, None, None]) / torch.tensor([.229, .224, .225])[:, None, None]
+
+
+def sam_features(sam, dataset, records, rows, batch=8, device="cuda"):
+    """SAM image features [rows of the dataset, 256, 64, 64], computed once and kept on disk."""
+    folder = SAM_CACHE[dataset]
+    folder.mkdir(parents=True, exist_ok=True)
+    if not (folder / "embedding.npy").exists():
+        np.lib.format.open_memmap(folder / "embedding.npy", mode="w+", dtype="float16", shape=(len(records), 256, 64, 64))
+        np.save(folder / "done.npy", np.zeros(len(records), bool))
+        (folder / "config.json").write_text(json.dumps(dict(rows=len(records), note="rows follow the manifest; done.npy marks filled rows")))
+    bank = np.load(folder / "embedding.npy", mmap_mode="r+")
+    done = np.load(folder / "done.npy")
+    need = [int(q) for q in np.unique(rows) if not done[q]]
+    started = time.time()
+    for j in range(0, len(need), batch):
+        part = need[j:j + batch]
+        with torch.inference_mode():
+            e = sam.get_image_embeddings(torch.stack([sam_input(dataset, records[i]["image"]) for i in part]).to(device))
+        bank[part] = e.half().cpu().numpy()
+        done[part] = True
+        if (j // batch + 1) % 50 == 0 or j + batch >= len(need):
+            bank.flush()
+            np.save(folder / "done.npy", done)
+            print(f"SAM features, {dataset}: {min(j + batch, len(need))}/{len(need)} · {(time.time() - started) / 60:.1f} min", flush=True)
+    return bank
